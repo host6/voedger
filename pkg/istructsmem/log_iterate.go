@@ -6,8 +6,56 @@
 package istructsmem
 
 import (
+	"encoding/binary"
+	"fmt"
+	"math"
+
 	"github.com/voedger/voedger/pkg/istructs"
 )
+
+// PLogBlockRange is an inclusive range of offsets in one PLog storage block.
+type PLogBlockRange struct {
+	block       uint64
+	first, last uint16
+}
+
+// NewPLogBlockRange selects all valid offsets in a zero-based block.
+func NewPLogBlockRange(block uint64) (PLogBlockRange, error) {
+	if block > math.MaxUint64>>partitionBits {
+		return PLogBlockRange{}, fmt.Errorf("PLog block %d exceeds the offset range", block)
+	}
+	r := PLogBlockRange{block: block, last: lowMask}
+	if block == 0 {
+		r.first = uint16(istructs.FirstOffset)
+	}
+	return r, nil
+}
+
+// Offsets returns the starting offset and count to pass to ReadPLog.
+func (r PLogBlockRange) Offsets() (first istructs.Offset, count int) {
+	return glueLogOffset(r.block, r.first), int(r.last-r.first) + 1
+}
+
+// StorageBounds returns the partition key and half-open clustering bounds for IAppStorage.Read.
+func (r PLogBlockRange) StorageBounds(partition istructs.PartitionID) (pKey, startCCols, finishCCols []byte) {
+	pKey, startCCols = PLogEventKey(partition, glueLogOffset(r.block, r.first))
+	if r.last < lowMask {
+		finishCCols = uint16bytes(r.last + 1)
+	}
+	return pKey, startCCols, finishCCols
+}
+
+// RowOffset reconstructs the absolute offset from a storage row's clustering column.
+func (r PLogBlockRange) RowOffset(cCols []byte) (istructs.Offset, error) {
+	if len(cCols) != uint16len {
+		return 0, fmt.Errorf("%w: PLog clustering column has length %d", ErrCorruptedData, len(cCols))
+	}
+	low := binary.BigEndian.Uint16(cCols)
+	if low < r.first || low > r.last {
+		return 0, fmt.Errorf("%w: PLog clustering value %d outside [%d, %d]", ErrCorruptedData, low, r.first, r.last)
+	}
+	return glueLogOffset(r.block, low), nil
+}
 
 // Function type to read log part (≤ 4096 events). Must read all records offsets within closed range [ofsHi+ofsLo1 … ofsHi+ofsLo2]
 //

@@ -22,12 +22,17 @@ func Provide(asf istorage.IAppStorageFactory, keyspaceIsolationSuffix ...string)
 	if len(keyspaceIsolationSuffix) > 0 && len(keyspaceIsolationSuffix[0]) > 0 {
 		res.keyspaceIsolationSuffix = keyspaceIsolationSuffix[0]
 	}
-	var err error
-	res.sysMetaAppSafeName, err = istorage.NewSafeAppName(appdef.NewAppQName(appdef.SysPackage, "meta"), func(string) (bool, error) { return true, nil })
+	res.sysMetaAppSafeName = MetaStorageName(res.keyspaceIsolationSuffix)
+	return res
+}
+
+// MetaStorageName returns the storage name for sys/meta. Normal deployments use an empty suffix.
+func MetaStorageName(keyspaceIsolationSuffix string) istorage.SafeAppName {
+	name, err := istorage.NewSafeAppName(appdef.NewAppQName(appdef.SysPackage, "meta"), func(string) (bool, error) { return true, nil })
 	if err != nil {
 		// notest
 		panic(err)
 	}
-	res.sysMetaAppSafeName.ApplyKeyspaceIsolationSuffix(res.keyspaceIsolationSuffix)
-	return res
+	name.ApplyKeyspaceIsolationSuffix(keyspaceIsolationSuffix)
+	return name
 }

@@ -127,3 +127,26 @@ func readAppStorageDesc(appQName appdef.AppQName, metaStorage istorage.IAppStora
 	}
 	return
 }
+
+// OpenExistingAppStorage reads the descriptor from the caller's open metadata storage
+// and opens the recorded application storage without provisioning it.
+func OpenExistingAppStorage(asf istorage.IAppStorageFactory, metaStorage istorage.IAppStorage, appQName appdef.AppQName) (istorage.IAppStorage, error) {
+	exists, desc, err := readAppStorageDesc(appQName, metaStorage)
+	if err != nil {
+		return nil, fmt.Errorf("read storage descriptor for %s: %w", appQName, err)
+	}
+	if !exists {
+		return nil, fmt.Errorf("missing storage descriptor for %s: %w", appQName, istorage.ErrStorageDoesNotExist)
+	}
+	if desc.Error != "" {
+		return nil, fmt.Errorf("%s: %w: %q", appQName, ErrStorageInitError, desc.Error)
+	}
+	if desc.Status != istorage.AppStorageStatus_Done {
+		return nil, fmt.Errorf("%s: %w: descriptor status %d", appQName, ErrStorageInitError, desc.Status)
+	}
+	name := desc.SafeName.String()
+	if len(name) > istorage.MaxSafeNameLength || !istorage.SafeAppNameRegexp.MatchString(name) {
+		return nil, fmt.Errorf("%s: %w: invalid storage name %q", appQName, ErrStorageInitError, name)
+	}
+	return asf.AppStorage(desc.SafeName)
+}

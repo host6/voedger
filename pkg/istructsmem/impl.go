@@ -437,14 +437,14 @@ func (e *appEventsType) ReadPLog(ctx context.Context, partition istructs.Partiti
 	default:
 		return readLogParts(offset, toReadCount, func(ofsHi uint64, ofsLo1, ofsLo2 uint16) (ok bool, err error) {
 			count := 0
-			pKey, cFrom := PLogEventKey(partition, glueLogOffset(ofsHi, ofsLo1))
-			cTo := uint16bytes(ofsLo2 + 1) // storage.Read() pass half-open interval [cFrom, cTo)
-			if ofsLo2 >= lowMask {
-				cTo = nil
-			}
+			blockRange := PLogBlockRange{block: ofsHi, first: ofsLo1, last: ofsLo2}
+			pKey, cFrom, cTo := blockRange.StorageBounds(partition)
 			err = e.app.config.storage.Read(ctx, pKey, cFrom, cTo, func(ccols, data []byte) error {
 				count++
-				ofs := glueLogOffset(ofsHi, binary.BigEndian.Uint16(ccols))
+				ofs, err := blockRange.RowOffset(ccols)
+				if err != nil {
+					return err
+				}
 				event := newEvent(e.app.config)
 				if err := event.loadFromBytes(data); err != nil {
 					event.Free()
