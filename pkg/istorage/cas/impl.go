@@ -305,6 +305,27 @@ func (s *appStorageType) Read(ctx context.Context, pKey []byte, startCCols, fini
 	return scanViewQuery(ctx, q, cb)
 }
 
+// LastClusteringColumn returns the greatest clustering column at or above startCCols,
+// without reading its value. An empty startCCols includes the whole partition.
+func (s *appStorageType) LastClusteringColumn(ctx context.Context, pKey, startCCols []byte) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	q := fmt.Sprintf("select c_col from %s.values where p_key=? and c_col>=? order by c_col desc limit 1", s.keyspace)
+	var cCols []byte
+	err := s.session.Query(q, pKey, safeCcols(startCCols)).
+		WithContext(ctx).
+		Consistency(gocql.Quorum).
+		Scan(&cCols)
+	if errors.Is(err, gocql.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return cCols, true, nil
+}
+
 func (s *appStorageType) Get(pKey []byte, cCols []byte, data *[]byte) (ok bool, err error) {
 	*data = (*data)[0:0]
 	q := fmt.Sprintf("select value from %s.values where p_key=? and c_col=?", s.keyspace)
