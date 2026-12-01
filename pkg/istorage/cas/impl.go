@@ -317,6 +317,17 @@ func (s *appStorageType) Get(pKey []byte, cCols []byte, data *[]byte) (ok bool, 
 	return err == nil, err
 }
 
+// LastClusteringColumn reads the last key at or after startCCols without fetching its value.
+func (s *appStorageType) LastClusteringColumn(ctx context.Context, pKey, startCCols []byte) ([]byte, bool, error) {
+	query := fmt.Sprintf("select c_col from %s.values where p_key=? and c_col>=? order by c_col desc limit 1", s.keyspace)
+	var col []byte
+	err := s.session.Query(query, pKey, startCCols).WithContext(ctx).Consistency(gocql.Quorum).Scan(&col)
+	if errors.Is(err, gocql.ErrNotFound) {
+		return nil, false, nil
+	}
+	return col, err == nil, err
+}
+
 func (s *appStorageType) GetBatch(pKey []byte, items []istorage.GetBatchItem) (err error) {
 	ccToIdx := make(map[string][]int)
 	values := make([]interface{}, 0, len(items)+1)

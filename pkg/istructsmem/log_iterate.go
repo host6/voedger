@@ -19,9 +19,12 @@ type PLogBlockRange struct {
 	first, last uint16
 }
 
+// MaxPLogBlock is the highest block number representable by a PLog offset.
+const MaxPLogBlock = math.MaxUint64 >> partitionBits
+
 // NewPLogBlockRange selects all valid offsets in a zero-based block.
 func NewPLogBlockRange(block uint64) (PLogBlockRange, error) {
-	if block > math.MaxUint64>>partitionBits {
+	if block > MaxPLogBlock {
 		return PLogBlockRange{}, fmt.Errorf("PLog block %d exceeds the offset range", block)
 	}
 	r := PLogBlockRange{block: block, last: lowMask}
