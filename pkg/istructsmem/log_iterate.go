@@ -13,6 +13,9 @@ import (
 	"github.com/voedger/voedger/pkg/istructs"
 )
 
+// MaxPLogBlock is the largest zero-based PLog storage block number.
+const MaxPLogBlock = math.MaxUint64 >> partitionBits
+
 // PLogBlockRange is an inclusive range of offsets in one PLog storage block.
 type PLogBlockRange struct {
 	block       uint64

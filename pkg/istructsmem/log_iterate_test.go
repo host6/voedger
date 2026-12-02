@@ -8,12 +8,30 @@ package istructsmem
 import (
 	"errors"
 	"io"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/voedger/voedger/pkg/istructs"
 )
+
+func TestPLogBlockRangeIncludesMaximumOffset(t *testing.T) {
+	require := require.New(t)
+
+	block, err := NewPLogBlockRange(MaxPLogBlock)
+	require.NoError(err)
+	first, count := block.Offsets()
+	require.Equal(4096, count)
+	require.Equal(istructs.Offset(math.MaxUint64), first+istructs.Offset(count-1))
+}
+
+func TestPLogBlockRangeRejectsBlockBeyondMaximum(t *testing.T) {
+	require := require.New(t)
+
+	_, err := NewPLogBlockRange(MaxPLogBlock + 1)
+	require.ErrorContains(err, "exceeds the offset range")
+}
 
 func Test_readLogParts(t *testing.T) {
 	const logSize = uint64(16 * 1000)
