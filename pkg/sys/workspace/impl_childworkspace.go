@@ -24,7 +24,7 @@ func execCmdInitChildWorkspace(args istructs.ExecCommandArgs) (err error) {
 	}
 	kb.PutInt32(field_dummy, 1)
 	kb.PutString(authnz.Field_WSName, wsName)
-	_, ok, err := args.State.CanExist(kb)
+	_, ok, err := args..CanExist(kb)
 	if err != nil {
 		return err
 	}
