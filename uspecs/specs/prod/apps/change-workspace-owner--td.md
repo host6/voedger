@@ -1,8 +1,24 @@
 # Feature technical design: Child workspace owner change
 
+**AIR-5388 requires a new operation.** Voedger creates nested workspaces today, but its supported commands cannot reparent an existing one while keeping the WSID and reconciling both directories and allocations. The Payments location's immediate parent is **`air.Reseller`**. The original branch restriction to `sys.UserProfile` would reject the actual destination. Move the existing workspace in place. The descriptor switch changes parent-derived access. A move remains in progress until its `wdoc.sys.WorkspaceOwnerChange` reaches `Completed` or `Failed`. The command accepts only `ToOwnerWSID`. [AIR-5388](https://untill.atlassian.net/browse/AIR-5388) · [Air reseller transfer](https://github.com/untillpro/airs-design/blob/main/resellerportal/change-resellers.md#open-questions)
+
+## Evidence from the current implementations
+
+| Path | Observed behavior |
+| --- | --- |
+| Air creation | Reseller Portal `paymentsLocationCreate` posts `c.sys.InitChildWorkspace` to the reseller WSID (`companyId` in the portal) with `WSKind=air.UntillPayments`, a generated `WSName` and initialization data including `AirLocationWSID`. It uses the record ID from `NewIDs[1]` to find the reseller's `ChildWorkspace` row. `TestBasicUsage_UPLocationCreation` creates `air.Reseller`, calls `InitChildWorkspace(wsp, reseller)` and waits in that reseller. `air.Reseller` is the descriptor of `ResellerWS`. The Air proposal puts coordination in the separate `air.ResellersWS`. [Portal](https://github.com/untillpro/web-portals/blob/main/resellersportal/src/features/locations/api.ts#L467-L531) · [Schema](https://github.com/untillpro/airs-bp3/blob/89e66aceab40d47f5daa85253b98badac8d20c92/packages/air/reseller.vsql#L4-L6) · [Air integration test](https://github.com/untillpro/airs-bp3/blob/89e66aceab40d47f5daa85253b98badac8d20c92/packages/air/it/impl_untillpayments_test.go#L3261-L3430) |
+| Air dependency | In the Payments workspace, `locationUPProfileFiller.applySplitCfg` reads the reseller's `UPProfile.BalanceAccountID` through `WorkspaceDescriptor.OwnerWSID` and builds split rules. `linkBackOffice` sends `LocationBoarded` there on `CompleteUPProfileCreation`. `storePaymentsBeneficiary` stores the reseller WSID in `PaymentsBeneficiary.ResellerID` when the profile is ready. Changing the account's reseller alone cannot redirect these reads. [Profile filler](https://github.com/untillpro/airs-bp3/blob/89e66aceab40d47f5daa85253b98badac8d20c92/packages/air/untillpayments/impl_fillupprofileprojector.go#L401-L445) · [Boarding](https://github.com/untillpro/airs-bp3/blob/89e66aceab40d47f5daa85253b98badac8d20c92/packages/air/untillpayments/impl_fillupprofileprojector.go#L547-L609) · [Beneficiary](https://github.com/untillpro/airs-bp3/blob/89e66aceab40d47f5daa85253b98badac8d20c92/packages/air/untillpayments/impl_storepaymentsbeneficaryprojector.go#L24-L71) |
+| Child and discovery | `execCmdInitChildWorkspace` rejects **any** hit in `ChildWorkspaceIdx(1, WSName)`, checks `WorkspaceByDescriptor` and inserts `ChildWorkspace` in the caller's workspace. `childWorkspaceIdxProjector` indexes the `ChildWorkspace` record ID on insert. `qcwbnQryExec` follows that record ID without checking activity. `TestBasicUsage_ChildWorkspaces` exercises the missing name and duplicate. `TestCreateChildOfChildWorkspace` proves nested creation. [Handlers](../../../../pkg/sys/workspace/impl_childworkspace.go) · [Child tests](../../../../pkg/sys/it/impl_childworkspace_test.go) · [Nested test](../../../../pkg/sys/it/impl_workspace_test.go) |
+| Allocation and initialization | `invokeCreateWorkspaceIDProjector` routes by parent and name. `execCmdCreateWorkspaceID` checks `WorkspaceIDIdx(OwnerWSID, WSName)`, permits an inactive allocation, calls `GetNextWSID` and inserts `WorkspaceID`. `workspaceIDIdxProjector` stores WSID and record ID. `invokeCreateWorkspaceProjector` calls `CreateWorkspace`, whose handler inserts the descriptor and kind singleton. `initializeWorkspaceProjector` runs `buildWorkspace`, post-init and `updateOwner`. Creation accepts HTTP 409 with a discarded body. `TestWorkspaceCreationErrors` covers retry exhaustion and error publication. [Creation](../../../../pkg/sys/workspace/impl.go) · [Allocator](../../../../pkg/sys/workspace/utils.go) · [Tests](../../../../pkg/sys/workspace/impl_test.go) |
+| Access and deactivation | `Authenticate` compares profile and scoped roles to the current owner. `cmdInitiateDeactivateWorkspaceExec` sets `ToBeDeactivated`. `projectorApplyDeactivateWorkspace` reads the descriptor, updates joined workspaces, routes `OnWorkspaceDeactivated` by parent/name and `OnChildWorkspaceDeactivated` by `OwnerID`, then sets `Inactive`. A descriptor-only edit would strand source records and could deactivate the wrong link. [Authentication](../../../../pkg/iauthnzimpl/impl.go) · [Deactivation](../../../../pkg/sys/workspace/impl_deactivate.go) · [TestDeactivateJoinedWorkspace](../../../../pkg/sys/it/impl_deactivateworkspace_test.go) |
+
+The [Jira comment](https://untill.atlassian.net/browse/AIR-5388?focusedCommentId=34528) and earlier branch draft propose move modes in three creation commands and completion by name. The [system declarations](../../../../pkg/sys/sys.vsql) and [registered handlers](../../../../pkg/sys/workspace/provide.go) implement creation and deactivation only for these transitions. Generic CUD supplies no multi-workspace reconciliation or retry identity. It also rejects mixing `sys.IsActive` and business fields in a client update. [TestIsActiveValidation](../../../../pkg/sys/it/impl_test.go)
+
+**Design choice.** Reuse the canonical records, index writers, lookup and routing code. A dedicated projector reapplies unfinished moves using `wdoc.sys.WorkspaceOwnerChange` and the current descriptor and links. Replay costs additional reads but avoids progress writes after every step and keeps allocation, templates and initialization on the creation path. Extending creation would require alternate semantics for every insert, conflict and callback.
+
 ## External actors
 
-- `*Client` calls the command as System in the child workspace. System or a User authorized to read the new owner's profile can look up the child there by name
+- `*Client` is Air's trusted backend acting as System in the target application. It serializes requests per location and checks each accepted move by the ID of its `wdoc.sys.WorkspaceOwnerChange`
 
 ## Components
 
@@ -15,275 +31,223 @@ Caller
     v
 Workspace operations
     +-- [/c.sys.ChangeWorkspaceOwner/]
-    +-- [/q.sys.QueryChildWorkspaceByName/]
+    +-- [ap.sys.ApplyWorkspaceOwnerChange]
+    +-- [/c.sys.AdvanceWorkspaceOwnerChange/]
     +-- [/q.sys.SqlQuery/]
-    +-- [ap.sys.InvokeCreateWorkspaceID]
     |
     v
 Workspace records
-    +-- [(Child workspace)]
-    +-- [(Destination profile)]
-    +-- [(Source parent)]
-    +-- [(Allocation records)]
+    +-- [(Moving workspace)]
+    +-- [(Parents and ancestors of Moving WSID)]
+    +-- [(AppWorkspace)]
 ```
 
 ### Workspace operations
 
-- `[/c.sys.ChangeWorkspaceOwner/]` is a proposed System-only command. The route identifies the workspace being moved. `FromOwnerWSID` identifies the workspace the caller believes currently owns it. `ToOwnerWSID` identifies the destination user profile. Both arguments are required
-- `[/q.sys.QueryChildWorkspaceByName/]` remains the destination read for creation and owner changes. A missing child-name entry returns HTTP 404. Keep `WSID` and `WSError` and add the optional result field `MoveWorkspaceWSID` for callers that need to distinguish a move row. [Query implementation](../../../../pkg/sys/workspace/impl_childworkspace.go)
-- `[/q.sys.SqlQuery/]` already reads singletons and CDocs by record ID. The System caller uses it in the moved workspace to read the accepted request if the destination cannot yet report the outcome. [Record reads](../../../../pkg/sys/sqlquery/impl_records.go)
-- `[ap.sys.InvokeCreateWorkspaceID]` is the existing child-creation projector. Extend its trigger to `AFTER INSERT ON (ChildWorkspace, WorkspaceOwnerChange)`. An ordinary child insert starts provisioning. An inserted `sys.WorkspaceOwnerChange` starts the ordered move steps. A move-marked child insert needs no provisioning, and a duplicate public command inserts no receipt. [Current triggers](../../../../pkg/sys/sys.vsql)
+- `[/c.sys.ChangeWorkspaceOwner/]` validates and accepts in the moving workspace. The route supplies the application and `Moving WSID`. At acceptance, `SrcWSID` is the current parent WSID from the descriptor's `OwnerWSID`, `DstWSID` is the requested parent WSID from `ToOwnerWSID` and `N` is the exact descriptor `WSName`
+- `[ap.sys.ApplyWorkspaceOwnerChange]` is the only new asynchronous projector, triggered `AFTER INSERT ON (WorkspaceOwnerChange)`. For each inserted `wdoc.sys.WorkspaceOwnerChange`, `event.Workspace()` gives `Moving WSID` and `rec.ID()` gives `WDocWorkspaceOwnerChangeID`. Reload the document on every delivery. Skip `Completed` and `Failed` moves
+- `[/c.sys.AdvanceWorkspaceOwnerChange/]` is an internal System-only command. The projector issues it by federation to the workspace owning each step, including the moving workspace. Each call accepts a closed set of operations and typed expectations. The command derives the permitted changes from `wdoc.sys.WorkspaceOwnerChange` at `Moving WSID`
+- `[/q.sys.SqlQuery/]` already selects a WDoc by ID with table/field authorization. Use it as System at `Moving WSID` for status. [Query authorization](../../../../pkg/sys/sqlquery/impl.go) · [readRecords](../../../../pkg/sys/sqlquery/impl_records.go)
 
 ### Workspace records
 
-- `[(Child workspace)]` owns `sys.WorkspaceDescriptor` and one proposed `sys.WorkspaceOwnerChange` record per accepted request. A local `LatestOwnerChange` reference on the descriptor identifies the receipt for command retries and the System caller’s diagnostic reads. The receipt stores the original owner tuple, source allocation location and record ID, destination profile, child name and metadata needed to attach, and outcome. Projector replay loads the **receipt inserted by the original event** using its persisted record ID. The descriptor's tuple `(OwnerApp, OwnerWSID, OwnerQName2, OwnerID)` controls derived ownership. `OwnerID` identifies the child record in the parent. [Authentication](../../../../pkg/iauthnzimpl/impl.go)
-- `[(Destination profile)]` owns `sys.ChildWorkspace` and its synchronous `ChildWorkspaceIdx` entry. Add optional `MoveWorkspaceWSID` and `MoveReceiptID` to a child row. A move stores the existing workspace WSID and the record ID of its receipt in that workspace. Store the foreign receipt ID as an integer scoped by the moved WSID on both the child and allocation. Ordinary creation and legacy rows read the move fields as zero. The public `WSID` stays zero until the attachment is ready
-- `[(Source parent)]` owns the original child record and name index. A transferred-out child receives a distinct moved marker. Child-by-name lookup returns 404 for that link, and creation may replace its index entry
-- `[(Allocation records)]` comprises the old and new `sys.WorkspaceID` records and `WorkspaceIDIdx` entries. Compute each pseudo WSID from its own parent WSID, the same name and the child's cluster. For direct reads, translate each pseudo WSID with `PseudoWSIDToAppWSID` and the app's workspace count, as the router does. Both keys can land in one app workspace or in different ones. [Routing](../../../../pkg/coreutils/appwsid.go) · [Router translation](../../../../pkg/router/impl_validation.go) · [Index schema](../../../../pkg/sys/sys.vsql)
+| Storage | Proposed minimum state |
+| --- | --- |
+| `[(Moving workspace)]` | Keep `sys.WorkspaceDescriptor`. The only new document type is System-only `wdoc.sys.WorkspaceOwnerChange`. Save `WSID=Moving WSID`, `ToOwnerWSID=DstWSID`, `WSName`, kind, the original owner tuple including the source `ChildWorkspace` record ID (`OwnerID`), the source `WorkspaceID` record ID and both allocation routes. Keep this snapshot immutable. Store `Status`, `ErrorCode` and `WSError` on the same document |
+| `[(Parents and ancestors of Moving WSID)]` | The cycle check follows the proposed parent chain from `DstWSID` to the root. The move changes `sys.ChildWorkspace` links only at `SrcWSID` and `DstWSID`. Keep `ChildWorkspaceIdx` and add optional `MoveWorkspaceWSID`, `WDocWorkspaceOwnerChangeID` and `Released` to `sys.ChildWorkspace`. The first two identify the inserting attempt while public `WSID` is zero and remain as provenance after publication. `Released` distinguishes a retired move link from ordinary deactivation |
+| `[(AppWorkspace)]` | Each `(parent WSID, N)` key routes to a [`sys.AppWorkspace`](../../../../pkg/sys/sys.vsql) that stores `sys.WorkspaceID` and `WorkspaceIDIdx`. `(SrcWSID,N)` and `(DstWSID,N)` can route to the same `AppWorkspace` or to different instances. Add optional `WDocWorkspaceOwnerChangeID` to `sys.WorkspaceID`. Existing `WSID` supplies the other half of the attempt identity. Retain the actual owner tuple and name on inactive history |
+
+Declare `WSID int64 NOT NULL` with `UNIQUE(WSID)` on `wdoc.sys.WorkspaceOwnerChange`. Always set `WSID` from the route. Reuse `ApplyUniques` and `uniques.GetRecordIDByUniqueCombination` to find the single active document at `Moving WSID`. Terminal updates set `sys.IsActive=false` through internal intents, releasing the unique value while retaining the record for `q.sys.SqlQuery` by ID. Reject reactivation. [Unique lookup](../../../../pkg/sys/uniques/utils.go) · [Index maintenance](../../../../pkg/sys/uniques/impl.go) · [TestUniquesUpdate](../../../../pkg/sys/it/impl_uniques_test.go) · [Record reads](../../../../pkg/sys/sqlquery/impl_records.go)
+
+WDocs stay outside the CRecord collection projection. Do not tag either new command or private table with the workspace-owner grants. Check `iauthnz.IsSystemPrincipal` for the routed WSID in both handlers. Enforce command-specific event validation for changes to `wdoc.sys.WorkspaceOwnerChange`, markers, ownership, lifecycle and links, including generic CUD and API v2. Permit the existing creation and deactivation writes only in their valid states. In particular, prevent overwriting a released or reserved row through a late creation callback. [Command pipeline](../../../../pkg/processors/command/provide.go) · [Grants and triggers](../../../../pkg/sys/sys.vsql)
 
 ## Scenarios
 
-### The initiating command validates the request
+### Air submits a transfer and checks its status
+
+```text
+*Client
+  -> [/c.sys.ChangeWorkspaceOwner/] at Moving WSID with ToOwnerWSID = DstWSID
+      -> [(Moving workspace)] resolve the active wdoc.sys.WorkspaceOwnerChange before comparing the current owner
+      -> out Accepted, Completed or a validation error
+  -> [/q.sys.SqlQuery/] at Moving WSID for an accepted transfer
+      -> [(Moving workspace)] read wdoc.sys.WorkspaceOwnerChange by ID, including after later moves
+```
 
 ```http
-POST /api/test1/app1/140737488555328/c.sys.ChangeWorkspaceOwner
+POST /api/untill/airs-bp/140737488555328/c.sys.ChangeWorkspaceOwner
 Content-Type: application/json
 
-{"args":{"FromOwnerWSID":140737488555310,"ToOwnerWSID":140737488555320}}
+{"args":{"ToOwnerWSID":140737488555320}}
 ```
 
-This moves workspace `140737488555328` from parent `140737488555310` to profile `140737488555320`. The caller can keep using the same workspace URL after the owner changes.
+The caller specifies the desired parent with one required positive, concrete `ToOwnerWSID int64`. Invalid credentials return 401, an unauthorized caller receives 403 and missing or malformed input returns 400. The route initialization check can return 403 for a missing or uninitialized moving workspace. System bypasses the normal active check, so the handler checks lifecycle itself. [Processor checks](../../../../pkg/processors/command/impl.go)
+
+#### Detect an active or completed transfer
+
+In the serialized command at `Moving WSID`, look up the active `wdoc.sys.WorkspaceOwnerChange` before comparing `OwnerWSID`. The descriptor can already name `DstWSID` while the links at `SrcWSID` still need retiring. The active document remains authoritative through publication or failure cleanup.
+
+| State at `Moving WSID` | Incoming `ToOwnerWSID` | Result |
+| --- | --- | --- |
+| `SrcWSID → DstWSID` is in progress | `DstWSID` | HTTP 200 `Accepted` with the same `WDocWorkspaceOwnerChangeID`, even after the switch or during cleanup |
+| `SrcWSID → DstWSID` is in progress | Any other WSID | HTTP 409 `MoveInProgress` with `DstWSID` and the active `WDocWorkspaceOwnerChangeID`. This includes `SrcWSID` even before the switch |
+| No active move | Equals the current `OwnerWSID` | Verify the published child and live allocation for the current parent. Return HTTP 200 `Completed` without writing. If a completed move created these links, return its `WDocWorkspaceOwnerChangeID` |
+| No active move | Differs from the current `OwnerWSID` | Validate a fresh move with `SrcWSID=OwnerWSID` and `DstWSID=ToOwnerWSID`. On acceptance return HTTP 200 `Accepted` and the ID of the new `wdoc.sys.WorkspaceOwnerChange` |
+
+A settled failure releases the active slot. The original owner remains current, so another request for the failed destination can start a fresh attempt. Air can still read any earlier `wdoc.sys.WorkspaceOwnerChange` by ID. Only the descriptor determines current ownership.
+
+For a matching current owner, check lifecycle, the full owner tuple and both indexed records, skipping destination availability checks. For move-origin links require matching `(Moving WSID, WDocWorkspaceOwnerChangeID)` and `Status=Completed` on the corresponding document. For an ordinary child with no move history, omit `WDocWorkspaceOwnerChangeID`. A dangling reference or contradictory tuple returns 409 `InconsistentLinks`. An unavailable read returns retryable 503 `ReadUnavailable`.
+
+For a different destination, read `SrcWSID` from the moving workspace's descriptor and run the complete preflight below. Return 404 `ParentNotFound` for a missing parent, 400 `UnsupportedWorkspace` or `HierarchyCycle` for an invalid target, and 409 `LifecycleConflict`, `InconsistentLinks`, `NameTaken`, `AllocationTaken` or `MoveInProgress` for conflicts. A rejected command writes nothing.
+
+#### Accept and observe a move
+
+For each newly accepted move, insert one active `wdoc.sys.WorkspaceOwnerChange` with `WSID=Moving WSID`, `Status=Accepted`, `ToOwnerWSID=DstWSID` and the original source snapshot. The next command at `Moving WSID` uses the synchronous unique index to find the same document, including on a concurrent retry. Recheck the saved source tuple at `Switch`.
+
+The typed result contains `Status`, `WSName`, `ToOwnerWSID` and optional `WDocWorkspaceOwnerChangeID`. On insertion take the assigned ID from `NewIDs["1"]` because the result is built before ID allocation. For a matching existing attempt read `Result.WDocWorkspaceOwnerChangeID`. Persist the pair `(Moving WSID, WDocWorkspaceOwnerChangeID)` and poll as System only for `Accepted`. An immediate `Completed` confirms the verified current assignment. [sendResponse](../../../../pkg/processors/command/impl.go) · [Pipeline order](../../../../pkg/processors/command/provide.go)
+
+```http
+POST /api/untill/airs-bp/140737488555328/q.sys.SqlQuery
+Content-Type: application/json
+
+{"args":{"Query":"SELECT ToOwnerWSID, WSName, Status, ErrorCode, WSError FROM sys.WorkspaceOwnerChange WHERE ID = 202501"},"elements":[{"fields":["Result"]}]}
+```
+
+Substitute `WDocWorkspaceOwnerChangeID` for `202501`. Decode the `Result` JSON, verify the destination and poll that exact ID with backoff and a deadline. `Completed` confirms that attempt succeeded. `Failed` reports the settled failure and reason. A timeout leaves the status unknown. Resume reading the same ID even after another move starts.
+
+#### Recover a lost acceptance reply
+
+If Air has `WDocWorkspaceOwnerChangeID`, query the document by that ID. Otherwise, while Air still owns the transfer and the desired destination remains valid, repeating the command joins a pending move or confirms the current assignment. After a settled failure it may start a fresh move. To recover the original move's status before deciding whether to retry, use the location's WLog over the submission interval. Find the `wdoc.sys.WorkspaceOwnerChange` insert for this command and destination in `CUDs` and query its stored ID. Keep Air pending if the result is ambiguous. [WLog projection](../../../../pkg/sys/sqlquery/impl.go) · [WLog query examples](../../../../pkg/sys/it/impl_sqlquery_test.go)
+
+Idempotency is relative to the current state. After `SrcWSID → DstWSID` followed by a move to a third parent, a call for the original `DstWSID` requests a move back from that third parent. After `SrcWSID → DstWSID → SrcWSID`, the same call requests a new `SrcWSID → DstWSID` move. A delayed public request is indistinguishable from a deliberate return move. Callers must serialize submissions per workspace and suppress obsolete retries. Internal retries remain tied to `(Moving WSID, WDocWorkspaceOwnerChangeID)`.
+
+### The command validates the hierarchy and both name mappings
 
 ```text
-*Client
-  -> [/c.sys.ChangeWorkspaceOwner/]: in the child workspace, FromOwnerWSID and ToOwnerWSID
-      -> [(Child workspace)]: read descriptor and latest receipt
-      -> [(Destination profile)]: check profile eligibility
-      -> out: if the descriptor already names ToOwnerWSID, HTTP 200 with WSName and outcome
-      -> [(Source parent)]: verify the original child and name mapping
-      -> [(Destination profile)]: check name availability for a fresh move
-      -> [(Allocation records)]: verify both owner/name mappings
-      -> [(Child workspace)]: record an accepted request and its original links
-      -> out: immediate validation error or WSName and outcome
+[/c.sys.ChangeWorkspaceOwner/]
+  -> [(Moving workspace)] read descriptor and derive the source after resolving any live attempt
+  -> [(Parents and ancestors of Moving WSID)] check SrcWSID and DstWSID, then follow the parent chain from DstWSID
+  -> [(AppWorkspace)] resolve the records for (SrcWSID,N) and (DstWSID,N)
+  -> [(Moving workspace)] insert wdoc.sys.WorkspaceOwnerChange after validation
 ```
 
-The route is `POST /api/{appOwner}/{app}/{workspaceWSID}/c.sys.ChangeWorkspaceOwner`. Obtain `WSName` from the local descriptor. Built-in commands can read same-app records and views from another workspace by supplying its WSID on the storage key. Resolve each relevant index entry to its referenced record. All initiating writes belong to the child workspace. [Record storage](../../../../pkg/sys/storages/impl_records_storage.go) · [View storage](../../../../pkg/sys/storages/impl_view_records_storage.go)
+1. Require one application and the current supported cluster. `Moving WSID` must identify a regular child with `OwnerApp` equal to the routed app, `OwnerQName2=sys.ChildWorkspace` and a real `OwnerID`. Exclude app workspaces, roots, user and device profiles, registry login ownership and cross-app links from moves. Read deprecated `OwnerQName` only when `OwnerQName2` is absent. Reject contradictory values
+2. Require the parents at `SrcWSID` and `DstWSID` to have the same registered descriptor kind, either user profiles or ordinary children of an application-defined kind. Exclude `sys.AppWorkspace` and device profiles as parents. This admits `air.Reseller → air.Reseller` without a platform dependency on Air. Require all three descriptors to match their WSIDs, be active with `Status=Active`, `InitCompletedAtMs>0` and empty `CreateError` and `InitError`. Verify the kind singleton exists. Reject `ToBeDeactivated` and `Inactive`
+3. Walk the descriptor chain from `DstWSID` up to a recognized root, following same-app child edges and stopping at the login-owned profile or app root. Reject the destination if the chain contains `Moving WSID`, repeats a WSID or reaches a broken link or an unrecognized boundary. This excludes self-parenting and moves under a descendant. Repeat this walk at `Switch` after the active `wdoc.sys.WorkspaceOwnerChange` is visible. At each hop check for an active move before reading its current owner. A confirmed overlap returns 409 at preflight or starts cleanup before the switch if already accepted. For reciprocal moves the later check sees the other active `wdoc.sys.WorkspaceOwnerChange` or the committed edge and rejects the cycle. Require current reads and retry if a consistent path cannot be established
+4. Resolve `ChildWorkspaceIdx(1,N)` at `SrcWSID` to the saved `OwnerID`. Require a live, unreleased, error-free child with the correct name, kind, cluster and public `WSID=Moving WSID`. Require the active allocation for `SrcWSID`, indexed record ID, indexed WSID and full owner tuple to agree. Reject a dangling or ambiguous mapping
+5. Derive `clusterID` from `Moving WSID`. Compute `GetPseudoWSID(P,N,clusterID)` independently for `P=SrcWSID` and `P=DstWSID`. Use the pseudo route for federation and `PseudoWSIDToAppWSID(pseudo, numAppWorkspaces)` for direct same-app reads. Read `WorkspaceIDIdx(P,N)` there, then the actual record. A legacy index without `IDOfCDocWorkspaceID` requires a lookup over `CollectionView(PartKey=1,DocQName=sys.WorkspaceID)` in that `AppWorkspace`. Match the exact owner, name and indexed WSID, then verify the record by ID. Require one live match for the source and proof of no live match for a free destination. Fail closed on ambiguity or missing evidence. Save the resolved physical WSID and record ID. [Routing helpers](../../../../pkg/coreutils/appwsid.go) · [Router](../../../../pkg/router/impl_validation.go) · [Record keys](../../../../pkg/sys/storages/impl_records_storage.go) · [View keys](../../../../pkg/sys/storages/impl_view_records_storage.go)
+6. At `DstWSID`, only a missing child key or an indexed, inactive `Released` row makes N available. Pending creation, move reservation and ordinary inactive child rows keep the name. The `(DstWSID,N)` allocation key must be absent or point to a verified inactive record. Check both keys even when one is free. These preflight reads do not reserve either key
 
-| Check | Immediate caller result |
-|---|---|
-| Authorization and input | Apply normal authentication and require System. Return 403 for an authenticated unauthorized caller. For an authorized caller, return 400 if `FromOwnerWSID` or `ToOwnerWSID` is missing or invalid, even if the destination already owns the workspace |
-| Workspace and profile | Require an active, successfully initialized child at the route and an active, initialized user profile at `ToOwnerWSID` in the same app. Missing workspaces return 404, unsupported kinds return 400, and incompatible lifecycle states return 409. App workspaces and login-owned profiles are ineligible targets |
-| Requested owner already set | If the local descriptor's `OwnerWSID == ToOwnerWSID`, return HTTP 200 with `WSName`. Return `Outcome=Accepted` if a pending receipt targets this owner, otherwise `Outcome=Completed`. This check precedes the expected-owner, name and allocation checks. It succeeds with a stale `FromOwnerWSID` and also when there is no receipt. Produce no write intents or new projector work |
-| Pending request while the owner still differs | If the latest receipt is pending and its expected and new owners match the request, return HTTP 200 with `Outcome=Accepted` and reuse that receipt. A different pending request returns 409 |
-| Source owner for a fresh move | Require the descriptor's `OwnerWSID` to equal `FromOwnerWSID`. Return 409 on mismatch |
-| Source ownership | Verify the descriptor, original parent child record, name index and active allocation all identify this app, name and workspace. Check the original child's initialization result. Read the deprecated owner QName when the newer field is absent. For a legacy allocation index missing its record ID, resolve the unique matching active allocation through the workspace's collection and verify the underlying record. Return 409 for inconsistent or ambiguous links |
-| Destination name | Apply the same name-availability rule as ordinary child creation. An active child or a pending attachment or creation occupies the name and returns 409. A moved-out child releases its name. Reuse after ordinary deactivation follows the separately scoped child-creation change |
-| Destination allocation | Check the destination owner/name allocation independently. A conflicting active registration or dangling index reference returns 409. A verified inactive registration is reusable under the existing allocation policy |
-
-For a fresh, authorized, well-formed request, return all independently detectable validation problems with the relevant WSID or name. Skip checks whose input could not be resolved. Surface an unavailable validation read immediately as a retryable service error. A rejected request creates no receipt, child or projector work.
-
-On first acceptance, write the receipt with outcome `Accepted` and set `LatestOwnerChange` in the same local event. Save the original IDs before changing ownership. Every `Accepted` response, including a retry, returns HTTP 200 with `WSName` and the receipt's `FromOwnerWSID` so the waiter can follow the existing move. The new owner's first child-by-name lookup may return 404 because the projector creates the destination entry asynchronously.
-
-A `Completed` no-op reports the owner observed by this call. For example, if B currently owns the workspace and a previously accepted B-to-C move has yet to switch the descriptor, requesting B returns HTTP 200 with `Completed`. The B-to-C move continues.
-
-### The projector changes ownership and publishes completion
+### The projector transfers ownership across partitions
 
 ```text
-[ap.sys.InvokeCreateWorkspaceID]
-  -> [(Child workspace)]: load receipt by the record ID from the triggering event
-  -> [(Destination profile)]: attach pending child and obtain its local record ID
-  -> [(Allocation records)]: register the existing WSID under the new owner
-  -> [(Child workspace)]: set the complete owner tuple
-  -> [(Allocation records)]: retire the original allocation by saved ID
-  -> [(Source parent)]: detach the original child by saved ID
-  -> [(Destination profile)]: publish the moved WSID
-  -> [(Child workspace)]: acknowledge completion on the receipt
+[ap.sys.ApplyWorkspaceOwnerChange]
+  -> [(Moving workspace)] read the inserted wdoc.sys.WorkspaceOwnerChange and current descriptor
+  -> [/c.sys.AdvanceWorkspaceOwnerChange/] reapply the move against the actual records
+      -> out matching effect, newly applied effect or conflict
+  -> [(Moving workspace)] verify the result and set Status on wdoc.sys.WorkspaceOwnerChange
 ```
 
-The existing projector handles a receipt by issuing commands in order as System. Commands within each partition execute serially. Each step reads its durable records and skips an identical write. A terminal receipt skips the entire event.
+On every delivery, use `(Moving WSID, WDocWorkspaceOwnerChangeID)` from the insert event to reload `wdoc.sys.WorkspaceOwnerChange`. Return immediately for `Completed` or `Failed`. For `Accepted`, reapply the same movement in order. The descriptor identifies which side of the switch to reconcile. The only other durable decision is a permanent pre-switch error on the document, which directs replay to cleanup.
 
-| Order | Existing command and destination | Move behavior and replay check |
-|---|---|---|
-| 1 | `c.sys.InitChildWorkspace` in the new owner's profile | Extend its arguments with `MoveWorkspaceWSID` and `MoveReceiptID`. Check the name locally. Reuse a row with the same origin pair, reject an occupied name, or insert the pending row with the saved creation metadata and origin pair. Return its actual child ID for both insertion and replay. Once step 3 saves that ID, verify the same row on replay. The synchronous name index serves both paths |
-| 2 | `c.sys.CreateWorkspaceID` in the destination allocation workspace | Accept the same move fields. Reuse an active allocation matching the new owner tuple, existing workspace WSID and receipt. A different live registration returns a conflict. Under an available key, insert `sys.WorkspaceID` with `WSID=MoveWorkspaceWSID` and the receipt ID. Only ordinary creation calls `GetNextWSID`. Both paths use the synchronous `WorkspaceIDIdx` projector |
-| 3 | `c.sys.CreateWorkspace` in the moved workspace | Extend the command with optional `MoveReceiptID`. In move mode require the existing initialized descriptor and verify the receipt, original owner tuple and destination child ID. Update the descriptor’s `OwnerApp`, `OwnerWSID`, `OwnerQName2` and `OwnerID` and save the destination child ID on the receipt in one event. An already matching tuple and receipt succeed. This branch only updates existing records. Ownership becomes effective here |
-| 4 | `c.sys.CUD` in the source allocation workspace | Read the saved original allocation by ID and verify its owner and target. Set `sys.IsActive=false` only if still active. A replacement under the same name has a different ID |
-| 5 | `c.sys.CUD` in the original parent | Mark its saved matching child row moved and inactive if still attached. Name lookup and creation consult the row referenced by the current index. This releases the old name after step 4 |
-| 6 | `c.sys.CUD` in the new owner’s profile | Verify the destination child ID and origin pair, then reuse creation’s `updateOwner` helper to set public `WSID` to the existing workspace WSID and `WSError=""`. Skip an identical publication. This is the waiter’s success signal |
-| 7 | `c.sys.CUD` in the moved workspace | Mark the triggering receipt `Completed` after publication succeeds. Replay checks the destination row and updates the saved receipt by ID only while pending |
+| State at `Moving WSID` | What to reapply |
+| --- | --- |
+| Original owner tuple, empty `ErrorCode` | Verify `SrcWSID`, reserve the name at `DstWSID`, register `Moving WSID` and switch. Continue with retirement and publication |
+| Original tuple, permanent error recorded | Clean up this attempt's unpublished rows and verify failure |
+| Destination tuple with the exact `ChildWorkspace` record ID for `WDocWorkspaceOwnerChangeID` at `DstWSID` | Verify both destination records. Retire the saved source links, publish the child at `DstWSID` and complete |
+| Any other tuple or conflicting evidence | Keep the move pending and report the conflicting WSIDs and record IDs for repair |
 
-The insert projectors dispatch on the stored data. `InvokeCreateWorkspaceID` skips provisioning for a `ChildWorkspace` with a move receipt. `InvokeCreateWorkspace` skips provisioning for a `WorkspaceID` with a move receipt because the receipt handler already calls step 3. Missing or zero move fields select the existing creation path, including login profile creation. `InitializeWorkspace` still runs on descriptor insertion. A move reuses the WSID, documents and workspace log. [Creation projectors and updateOwner](../../../../pkg/sys/workspace/impl.go) · [Projector declarations](../../../../pkg/sys/sys.vsql)
+**Receiving command.** The projector calls `c.sys.AdvanceWorkspaceOwnerChange` as System with `Moving WSID`, `WDocWorkspaceOwnerChangeID`, the operation and relevant record IDs. Inside the serialized command, read `wdoc.sys.WorkspaceOwnerChange` by that ID at `Moving WSID`. Require `Status=Accepted`, `sys.IsActive=true` and the same document ID in the moving workspace's unique index. Derive the permitted workspace, key and expected values from the document and check the descriptor and local records before emitting intents. Create destination rows only while the original tuple is intact and the document has no error. Require the exact switched tuple and destination origin for source retirement and publication. Reject obsolete attempts or conflicting rows with 409. Use authoritative reads, retry unavailable or inconsistent materialization and never follow a check with an unchecked generic CUD. Each write below is one local command event. The PLog is the durability boundary. Confirm the record and synchronous index before proceeding. [Command pipeline](../../../../pkg/processors/command/provide.go)
 
-Move fields are internal to System writes. Validate paired fields where both are required. A populated marker must refer to an accepted receipt for this target and destination. Apply the same restrictions to generic CUD writes of move metadata and the receipt. Ordinary callers retain their existing creation permissions. The receipt ID is a local record reference. The caller supplies only `FromOwnerWSID` and `ToOwnerWSID` to `ChangeWorkspaceOwner`.
+| Operation and receiver | Local effect and replay condition |
+| --- | --- |
+| `CheckSource` at `SrcWSID` | After acceptance, check the source parent's active lifecycle, saved `ChildWorkspace` record ID and `ChildWorkspaceIdx(1,N)` in its command queue. Verify the source allocation by its saved record ID. This read serializes with a deactivation already underway |
+| `Reserve` at `DstWSID` | Recheck the destination parent's lifecycle and `ChildWorkspaceIdx(1,N)`. Insert `ChildWorkspace` with the original metadata, `MoveWorkspaceWSID=Moving WSID`, the same `WDocWorkspaceOwnerChangeID`, `WSID=0` and empty `WSError`. The synchronous index stores the new record ID, denoted `DstChildRecordID`. Reuse an exact active reservation for this attempt. A foreign occupant conflicts |
+| `Register` at the `AppWorkspace` for `(DstWSID,N)` | Verify the reservation by `DstChildRecordID` and resolve `WorkspaceIDIdx(DstWSID,N)`. Insert `WorkspaceID` with `WSID=Moving WSID`, the same `WDocWorkspaceOwnerChangeID`, original metadata and tuple `(app,DstWSID,sys.ChildWorkspace,DstChildRecordID)`. The synchronous index stores `Moving WSID` and the allocation record ID, denoted `DstAllocationRecordID`. Reuse only the matching live row and index |
+| `Switch` at `Moving WSID` | Require an active `wdoc.sys.WorkspaceOwnerChange` with no error and the exact original descriptor tuple. Recheck lifecycles, ancestry, original links and both destination rows. Update `(OwnerApp,OwnerWSID,OwnerQName2,OwnerID)` together to `(app,DstWSID,sys.ChildWorkspace,DstChildRecordID)`. This changes parent-derived access. A matching destination tuple and origin prove the switch already happened |
+| `RetireAllocation` at the `AppWorkspace` for `(SrcWSID,N)` | Require the switched descriptor. Read the saved original allocation by ID and verify the tuple, `N`, `Moving WSID` and the live index before setting `sys.IsActive=false`. The same inactive row proves success even after name reuse |
+| `ReleaseChild` at `SrcWSID` | Require retirement proof. Verify the saved `ChildWorkspace` record ID, the source index, `N`, kind and `Moving WSID`. Set `Released=true` and `sys.IsActive=false` together through internal record intents. A released inactive row proves success. `N` is reusable here |
+| `Publish` at `DstWSID` | Require both source retirements and a live allocation at `DstAllocationRecordID`. Check the index still selects `DstChildRecordID`, the matching origin and zero public WSID. Set `WSID=Moving WSID` with empty `WSError`. An exact live publication already satisfies the step |
+| `Complete` at `Moving WSID` | Verify the new tuple, live indexed child and allocation for `DstWSID`, and both saved inactive source records. Allow replacement rows under the old name at `SrcWSID`. Set `Status=Completed` and `sys.IsActive=false` together on `wdoc.sys.WorkspaceOwnerChange` identified by `WDocWorkspaceOwnerChangeID`. A repeated delivery sees the terminal result |
 
-### A caller waits through a restart or a lost response
+`DstChildRecordID` and `DstAllocationRecordID` denote existing record IDs in this sequence. Recover each from `NewIDs["1"]` on insert or `Result.RecordID` after verifying an existing row. A 409 alone proves nothing. The two destination indexes and the original record IDs on `wdoc.sys.WorkspaceOwnerChange` supply everything needed for replay. Only the owner fields of the descriptor change. The moving workspace keeps its WSID, descriptor ID, kind singleton, name, initialization state, log, descendants and references.
+
+### A receiver loses a reply or rejects a step
 
 ```text
-*Client
-  -> [/q.sys.QueryChildWorkspaceByName/]: in the new owner's profile, returned WSName
-      -> [(Destination profile)]: look up the indexed child row
-      -> out: 404 before attachment, zero WSID while pending, moved WSID after publication
-  -> [/q.sys.SqlQuery/]: in the moved workspace, when the destination lookup is unresolved
-      -> [(Child workspace)]: select LatestOwnerChange from the descriptor, then select that receipt by ID
-      -> out: accepted, completed or failed, with WSError on failure
+[ap.sys.ApplyWorkspaceOwnerChange]
+  -> [(Moving workspace)] verify the tuple and record a permanent pre-switch error
+  -> [/c.sys.AdvanceWorkspaceOwnerChange/] reconcile each possible destination write
+  -> [(Moving workspace)] verify cleanup before setting Status=Failed on wdoc.sys.WorkspaceOwnerChange
 ```
 
-After acceptance, poll `q.sys.QueryChildWorkspaceByName` in `ToOwnerWSID` with the returned `WSName`. The System caller uses these rules:
-
-| Destination lookup | Waiter action |
-|---|---|
-| HTTP 404 indicating the child name is absent | Treat the first and subsequent misses before attachment as pending. Check the receipt in the moved workspace, then retry after the polling delay |
-| HTTP 200, `WSID=0` and empty `WSError` | Attachment may be visible before publication. Check the receipt, then retry |
-| HTTP 200, `MoveWorkspaceWSID` and public `WSID` both equal the routed workspace, with empty `WSError` | Return success, including on the first poll. Publication follows retirement and detachment at the old owner |
-| HTTP 200 for an ordinary creation, a different moved workspace, or a row with an error | A reused name can expose another child’s result. Check the receipt before attributing an outcome to this move |
-| Authorization, invalid route or another unexpected error | Surface the error. Only a child-name miss counts as a pending 404 |
-
-Start the waiter only for an `Accepted` response. For an unresolved lookup, use the existing `q.sys.SqlQuery` in the moved workspace as System. Read `SELECT LatestOwnerChange FROM sys.WorkspaceDescriptor`, then `SELECT FromOwnerWSID, ToOwnerWSID, WSName, Outcome, WSError FROM sys.WorkspaceOwnerChange WHERE ID = <local record ID>` with the ID from the first read. The query already supports both record shapes. Keep the receipt’s read and write privileges restricted to System. [SQL record selection](../../../../pkg/sys/sqlquery/impl_records.go)
-
-Match `ToOwnerWSID` from the request and `FromOwnerWSID` and `WSName` from the command response. A matching `Failed` returns its recorded error immediately, even when the name is absent or belongs to another workspace. While `Accepted`, retry with a delay until the deadline. After `Completed`, repeat the directory lookup once and report if the published link has since disappeared or changed. A different latest request means this move has been superseded.
-
-Extend VIT’s shared `waitForWorkspace` loop with an optional expected moved WSID and the accepted request context. In move mode, permit the child-name 404 at the HTTP layer before calling `SectionRow()`, request the additional result field, compare the exact WSID, and use the receipt fallback above. In the query result, dispatch `AsInt64` by field name so a pending row can return its nonzero `MoveWorkspaceWSID` alongside a zero `WSID`. Creation callers keep their existing field selection, deadline and error handling. [Creation waiter](../../../../pkg/vit/utils.go) · [Query result accessor](../../../../pkg/sys/workspace/impl_childworkspace.go)
-
-If the command response was lost, resend the same `FromOwnerWSID` and `ToOwnerWSID` **to the same moved workspace**. For example, Alice transfers Shop to Bob, but the caller times out waiting for the response. A retry while Bob owns Shop returns HTTP 200 with `Accepted` until the move is acknowledged and `Completed` afterwards.
-
-Now suppose Bob transfers Shop to Carol before the retry arrives. A command accepting only `ToOwnerWSID=Bob` could treat the retry as a fresh transfer from Carol to Bob. With `FromOwnerWSID=Alice`, the retry returns HTTP 409 and Carol keeps Shop. Sending only `ToOwnerWSID=Bob` to the proposed command returns HTTP 400 for the missing `FromOwnerWSID`. If Shop eventually returns to Alice, the same pair can describe a fresh move.
-
-### The projector encounters an execution failure
-
-```text
-[ap.sys.InvokeCreateWorkspaceID]
-  -> [(Child workspace)]: read the original receipt and actual owner tuple
-  -> [(Destination profile)]: check whether this receipt ever attached a child
-  -> [(Allocation records)]: retire this attachment's registration if necessary
-  -> [(Destination profile)]: release this attachment's failed row if present
-  -> [(Child workspace)]: record the failure visible to the System caller
-```
-
-On transient storage or federation errors, replay the commands from durable state. An unanswered write may have succeeded. Re-read the descriptor before choosing recovery. If the original tuple is still in effect and a permanent error prevents attachment, record `Failed` and `WSError` on the local receipt. For example, another command may take the destination name between synchronous validation and async attachment. Its row and allocation belong to that other child.
-
-If this request already attached a child and encounters a permanent failure before the descriptor switches, persist the failure reason on the receipt so replay resumes cleanup. Retire only a registration matching the failed attachment's full owner tuple and target WSID. Mark only its own child row failed and inactive, record its `WSError`, and release the name for reuse. After these idempotent writes finish, mark the receipt `Failed`. The operator can then submit a fresh request after correcting the cause. After the descriptor switches, retry the remaining steps towards publication. Record a persistent inconsistency and affected IDs on the receipt for operator repair. The waiter remains pending until replay succeeds or its deadline expires.
+- **Lost reply or restart.** Return transient errors so the async actualizer redelivers the `wdoc.sys.WorkspaceOwnerChange` insert event. If registration committed, replay finds the same `DstChildRecordID` and `DstAllocationRecordID`. If the switch committed, replay observes `OwnerWSID=DstWSID` and finishes the move forward. An uncertain reply or expired caller deadline leaves `wdoc.sys.WorkspaceOwnerChange` active. [Async actualizer](../../../../pkg/processors/actualizers/async.go)
+- **Destination name taken.** If creation wins after validation, `Reserve` reports a conflict. `BeginAbort` at `Moving WSID` records `ErrorCode` and `WSError` on the active `wdoc.sys.WorkspaceOwnerChange` only if the original tuple remains. `Switch` and `BeginAbort` are mutually exclusive at `Moving WSID`. A lost abort reply is resolved by rereading the document by `WDocWorkspaceOwnerChangeID`. Preserve the winning child and allocation
+- **Settle pending writes.** Once the error is durable, `Reserve`, `Register` and `Switch` reject further work for that `WDocWorkspaceOwnerChangeID`. Send `CancelRegistration` to the `AppWorkspace` for `(DstWSID,N)`, then `CancelReservation` to `DstWSID`, even when an insert reply never arrived. Each command must observe the error on the same document, inspect the exact indexed row and retire only this attempt's live allocation or unpublished child. Confirm absence when the key is empty or belongs to a verified unrelated occupant. Keep ambiguous cases pending
+- **Why cleanup is safe.** Each cancellation runs through the same serialized receiver as its corresponding insert. An earlier insert finishes before cancellation examines the record. A queued insert that runs later rereads `wdoc.sys.WorkspaceOwnerChange` by ID and refuses the write. A timeout requires another cleanup pass. Only after both commands have acknowledged settlement and the moving workspace verifies the original tuple and source links may `Fail` atomically set `Status=Failed` and `sys.IsActive=false` on that document
+- **Delayed callback after replacement.** The receiving command reads the document identified by the old `WDocWorkspaceOwnerChangeID`. Its terminal status and the different active ID rule out every write, even if the same name is free again. Replaying a terminal insert also exits immediately. After switch, report any irreconcilable mismatch with `Moving WSID`, `WDocWorkspaceOwnerChangeID`, operation and record IDs and retry after repair. Keep `wdoc.sys.WorkspaceOwnerChange` active until publication and verification succeed
 
 ## Sequence diagrams
 
-### Validation and acceptance in the moved workspace
+### Access, discovery and move completion
 
 ```mermaid
 sequenceDiagram
     participant C as *Client
-    participant A as [/c.sys.ChangeWorkspaceOwner/]
-    participant W as [(Child workspace)]
-    participant O as [(Source parent)]
-    participant D as [(Destination profile)]
-    participant R as [(Allocation records)]
-    C->>A: ChangeWorkspaceOwner(FromOwnerWSID, ToOwnerWSID) at moved WSID
-    A->>W: Read descriptor, name and latest receipt
-    A->>D: Check profile eligibility
-    alt Current owner equals ToOwnerWSID
-        alt Move to this owner is still pending
-            A-->>C: 200 Accepted with WSName and FromOwnerWSID from receipt
-        else Requested ownership is already in effect
-            A-->>C: 200 Completed with WSName
-        end
-    else Matching move pending before the switch
-        A-->>C: 200 Accepted with WSName and FromOwnerWSID from receipt
-    else Different move pending
-        A-->>C: 409 Conflict
-    else Fresh request
-        A->>O: Verify expected owner and child record
-        A->>D: Check name availability
-        A->>R: Check both owner and name allocation mappings
-        alt Invalid owner, occupied name or other validation problem
-            A-->>C: Immediate error with validation details
-        else Valid move
-            A->>W: Insert receipt and set latest receipt reference
-            A-->>C: 200 Accepted with WSName and FromOwnerWSID from receipt
-        end
-    end
-```
-
-### The new owner sees the child appear and then become ready
-
-```mermaid
-sequenceDiagram
-    participant C as *Client
-    participant Q as [/q.sys.QueryChildWorkspaceByName/]
-    participant P as [ap.sys.InvokeCreateWorkspaceID]
-    participant W as [(Child workspace)]
-    participant D as [(Destination profile)]
-    participant R as [(Allocation records)]
-    participant O as [(Source parent)]
-    C->>Q: Look up WSName at new owner before attachment
-    Q->>D: Read child-name index
-    Q-->>C: 404 child not found
-    Note over P,W: AFTER INSERT ON WorkspaceOwnerChange
-    P->>W: Load receipt inserted by this event
-    P->>D: InitChildWorkspace with moved WSID and receipt ID
-    D-->>P: Destination child record ID
-    C->>Q: Poll the same name at new owner
-    Q-->>C: 200 with WSID 0 and empty WSError
-    P->>R: CreateWorkspaceID for the existing WSID
-    P->>W: CreateWorkspace updates descriptor and receipt
-    P->>R: CUD retires original allocation by ID
-    P->>O: CUD marks original child moved and inactive
-    P->>D: CUD publishes existing WSID and empty WSError
-    C->>Q: Poll the same name at new owner
-    Q-->>C: 200 with exact moved WSID and empty WSError
-    P->>W: CUD marks receipt Completed
-```
-
-### Failure before attachment and replay after a lost reply
-
-```mermaid
-sequenceDiagram
-    participant C as *Client
-    participant T as [/q.sys.SqlQuery/]
-    participant P as [ap.sys.InvokeCreateWorkspaceID]
-    participant W as [(Child workspace)]
-    participant D as [(Destination profile)]
-    participant R as [(Allocation records)]
-    participant O as [(Source parent)]
-    P->>W: Load receipt by original event record ID
-    alt Another child took the destination name after acceptance
-        P->>D: InitChildWorkspace with moved WSID and receipt ID
-        D-->>P: Name conflict
-        P->>W: Verify original tuple and record Failed with reason
-        C->>T: Select LatestOwnerChange at moved WSID
-        T->>W: Read descriptor singleton
-        T-->>C: Local receipt record ID
-        C->>T: Select receipt by ID in the same workspace
-        T->>W: Read workspace owner change record
-        T-->>C: Matching owners, WSName, Failed and WSError
-    else Descriptor update succeeded and its reply was lost
-        P->>D: Recover existing attachment ID
-        P->>R: Verify existing destination registration
-        P->>W: Observe new owner tuple and skip descriptor write
-        P->>R: Retire original allocation if active
-        P->>O: Detach original child if still attached
-        P->>D: Publish exact WSID if still pending
-        P->>W: Mark receipt Completed
-    end
+    participant Moving as [(Moving workspace)]
+    participant P as [ap.sys.ApplyWorkspaceOwnerChange]
+    participant H as [(Parents and ancestors of Moving WSID)]
+    participant I as [(AppWorkspace)]
+    C->>Moving: ChangeWorkspaceOwner(ToOwnerWSID = DstWSID)
+    Moving-->>C: Accepted with WDocWorkspaceOwnerChangeID in NewIDs["1"]
+    Moving-->>P: wdoc.sys.WorkspaceOwnerChange inserted
+    P->>Moving: Reload wdoc.sys.WorkspaceOwnerChange and descriptor on every delivery
+    P->>H: Verify the link at SrcWSID and reserve the name at DstWSID
+    P->>I: Register Moving WSID under DstWSID
+    P->>Moving: Switch the descriptor if OwnerWSID still equals SrcWSID
+    Note over Moving,H: New authorizations use DstWSID while SrcWSID may still list Moving WSID
+    P->>I: Retire the saved allocation for SrcWSID
+    P->>H: Release the child at SrcWSID, then publish it at DstWSID
+    P->>Moving: Verify links and set Status=Completed on wdoc.sys.WorkspaceOwnerChange
+    C->>Moving: SqlQuery by WDocWorkspaceOwnerChangeID
+    Moving-->>C: Completed
 ```
 
 ## Cross-cutting concerns
 
-### Membership
+### Authorization and lifecycle
 
-- Ownership writes affect the directory, allocation, descriptor and change receipt. Invitations are addressed to the child WSID. Pending invitations can be accepted during the move, and an existing member who becomes owner retains their independent membership. Future deactivation follows the new owner tuple. [Invite processing](../../../../pkg/sys/invite/impl_applyinviteevents.go) · [Deactivation routing](../../../../pkg/sys/workspace/impl_deactivate.go)
+- Every new authentication reading the switched descriptor uses `DstWSID`. A user profile matching `OwnerWSID` gains `WorkspaceOwner` directly. A reseller's members need applicable roles. A previously enriched `RoleScopeWorkspacesOwnedBy` claim for `SrcWSID` stops matching `Moving WSID` and one for `DstWSID` starts matching, even with tokens issued before the switch. Authorization already performed can finish. Refresh cached principals or reauthorize long-lived operations before their next protected action. [Authenticate](../../../../pkg/iauthnzimpl/impl.go) · [Enrichment](../../../../pkg/sys/authnz/impl_enrichprincipaltoken.go) · [TestForeignAuthorization](../../../../pkg/sys/it/impl_childworkspace_test.go)
+- Every explicit grant follows its own lifetime. Retain active `Subject` roles, global roles, `RoleScopeWorkspace` claims for `Moving WSID`, workspace-scoped API tokens and normal device policy. API tokens bypass descriptor lookup. Tokens remain valid until normal expiry or revocation. An old parent-scoped token can match again after a return move if still valid. Keep pending invites, accepted memberships and `JoinedWorkspace` links keyed to `Moving WSID`. Descendants still compare their owner claims against their own immediate parent. Revoking explicit grants requires a separate operation. [TestAuthenticate and TestIssueAPITokenScopes](../../../../pkg/iauthnzimpl/impl_test.go) · [handleApplyJoinWorkspace](../../../../pkg/sys/invite/impl_applyinviteevents.go)
+- `InitiateDeactivateWorkspace` checks the active `wdoc.sys.WorkspaceOwnerChange` at `Moving WSID` in its local command before setting `ToBeDeactivated`. At a parent, also inspect live `ChildWorkspace` rows via `CollectionView`. Resolve published children by `WSID` and move reservations by `MoveWorkspaceWSID`. Skip ordinary pending creates with neither value. Return 409 if the child's active `wdoc.sys.WorkspaceOwnerChange` identifies this parent and row by the saved source tuple or by the destination WSID, name and matching `(Moving WSID, WDocWorkspaceOwnerChangeID)` origin. Fail closed on unavailable reads. [Collection projection](../../../../pkg/sys/collection/collection.go)
+- If deactivation started first, `CheckSource` at `SrcWSID` or `Reserve` at `DstWSID` observes the changed status and the move aborts before switching. Otherwise the source parent sees the active `wdoc.sys.WorkspaceOwnerChange` at `Moving WSID` until release, and the destination parent sees the reservation or published link until completion. After release the source parent can deactivate independently. Later deactivation of the moving workspace follows the owner tuple for `DstWSID`
+- Bind deactivation's child and allocation callbacks to the deactivating workspace's WSID and the expected `ChildWorkspace` record ID (`OwnerID`), verify the descriptor's deactivation state and matching local row, and ignore an obsolete callback. Extend `OnWorkspaceDeactivatedParams` with optional `ExpectedWSID` and `ExpectedOwnerID`, and `OnChildWorkspaceDeactivatedParams` with optional `ExpectedWSID`. The current allocation callback takes only parent and name. For legacy callbacks lacking identity, require independent proof from the indexed workspace's descriptor before mutating a live row. Preserve registry login routing. [Deactivation handlers](../../../../pkg/sys/workspace/impl_deactivate.go)
 
-### Directory visibility
+### Discovery and compatibility
 
-- Every active-child listing excludes moved-out records. The generic collection remains available for reading historical child records. Polling one destination name uses the synchronous child index and its referenced CDoc
+- Every move insert still runs its synchronous index projector. In `invokeCreateWorkspaceIDProjector` and `invokeCreateWorkspaceProjector` skip only the individual insert carrying a valid move origin. Validate markers at write time. Keep descriptor updates outside `InitializeWorkspace`. Propagate index writer errors currently skipped by `workspaceIDIdxProjector` and verify materialization on recovery. Deploy the index readers, insert filters and lifecycle checks before enabling moves on any writer. [Creation projectors](../../../../pkg/sys/workspace/impl.go)
+- Every historical row with omitted markers reads as zero or false. On replay of an original child insert, check the current row by ID before dispatch. At `CreateWorkspaceID` reject stale child calls if the parent's indexed `ChildWorkspace` record ID has changed, the row is released, reserved for a move or already published. This prevents a delayed creation call from allocating again between retirement and name reuse. Apply this check only to `sys.ChildWorkspace` owners. Ordinary child creation and registry `Login` keep using `ApplyInvokeCreateWorkspaceID`, the allocator, templates and initialization. Registry uses `GetPseudoWSID(NullWSID,wsName,profileCluster)`. Preserve the existing creation waiter and command payloads. [Registry projector](../../../../pkg/registry/impl_invokecreateworkspaceid.go) · [waitForWorkspace](../../../../pkg/vit/utils.go)
+- Every name lookup resolves the indexed record. Hide reserved and released move rows with 404 in `QueryChildWorkspaceByName`. Keep ordinary pending creation's zero WSID behavior. After the switch, `SrcWSID` may briefly list `Moving WSID`. After release neither parent lists it until publication at `DstWSID`. The release marker permits the next insert to overwrite the old index safely. Share the legacy allocation resolver with creation so a retired pre-upgrade allocation can be replaced. Generic collection reads can expose history and reservations. Operational lists and detail lookups must require an active, unreleased, error-free child with nonzero WSID. Directory visibility grants no access. [Child lookup](../../../../pkg/sys/workspace/impl_childworkspace.go) · [Portal list and detail](https://github.com/untillpro/web-portals/blob/main/resellersportal/src/features/locations/api.ts#L292-L419)
 
-### Verification
+### Verification matrix
 
-- Send a request with only `ToOwnerWSID` and verify HTTP 400 with no receipt or projector work, including when the destination already owns the workspace
-- For a fresh move to a different owner, call the public command at the moved WSID with a stale expected parent, an occupied name, an allocation-only conflict, inconsistent source links and a failed cross-workspace read. Assert immediate errors for all resolvable failed checks and the absence of an accepted receipt and destination attachment
-- Pause the projector before attachment and poll the destination twice. Expect two child-name 404s and a matching `Accepted` receipt at the moved WSID. Resume, observe zero WSID after attachment, then the exact moved WSID with empty `WSError` only after old-link cleanup. Cover completion before the first poll, the wait deadline and an authorization error
-- Occupy the destination name after acceptance and before attachment. Verify the System waiter reports the source receipt's failure and the occupying child and allocation are untouched. Exercise a failure after attachment and before the descriptor switches as well
-- For a workspace created under B with no receipt, request B twice with a stale expected owner A. Expect HTTP 200, `Completed` and the workspace name both times. Verify that neither call writes a receipt, changes a directory or allocation record, or schedules projector work
-- Retry an A-to-B move before attachment, after the descriptor switches, after publication and after acknowledgement. Expect HTTP 200 each time, `Accepted` until acknowledgement and `Completed` afterwards, with one receipt and destination child. During cleanup, also request B with a different valid expected owner and verify the waiter follows the original A-to-B receipt
-- While a B-to-C move is pending and B is current, request B and expect HTTP 200 with `Completed`. Let the move finish, then request B with expected owner A and verify HTTP 409
-- Replay each move step after a lost reply. Verify the original event still addresses its receipt after name reuse, replacement rows survive cleanup, and the destination has one live allocation. Exercise both allocation-routing cases
-- Exercise ordinary child creation, registry login profile creation and old rows without move fields. Verify normal provisioning and the creation waiter. For a move, assert the WSID allocator, template application and workspace initialization never run
-- Verify that ordinary callers cannot set move metadata through creation commands or direct CUD, and that only System can read or mutate the receipt. Cover a destination row from an unrelated creation during a move wait
-- After publication, check the old parent's 404, reuse of its released name, later deactivation through the new owner tuple and continued invitation acceptance
+| Exercise | Observable result |
+| --- | --- |
+| Move a nested Payments-like child across partitions, then repeat with both keys in one `AppWorkspace` | Same `Moving WSID`, documents, log history, descendants, invitations and references. Exactly one live destination child and allocation, full tuple and indexes agree |
+| Pause before switch, at switch, after release and after publication | `DstWSID` reserves the name yet returns 404 until published. Access derived from `SrcWSID` ends at switch. The directory at `SrcWSID` later returns 404. `wdoc.sys.WorkspaceOwnerChange` reaches `Status=Completed` only after verification |
+| Reuse the child name at `SrcWSID` immediately and replay old cleanup and deactivation | Fresh child and allocation survive. The original records stay inactive. Ordinary inactive child policy still applies |
+| Try bad inputs, unauthorized commands, forged writes, inconsistent ownership, cycles, wrong kinds and dangling or legacy allocation indexes | Correct HTTP result and no accepted work on rejection. A legacy index is accepted when the lookup resolves exactly one live allocation record |
+| Race competing destinations, reciprocal moves, ancestor changes and deactivation at `Moving WSID`, `SrcWSID` or `DstWSID` | At most one conflicting change commits. A settled attempt releases the unique value. No cycle or split ownership. Later deactivation targets `DstWSID` and its allocation |
+| Request `DstWSID`, then `SrcWSID` and a third parent while `SrcWSID → DstWSID` is pending, including after switch and during abort | The request for `DstWSID` returns 200 `Accepted` with the original `WDocWorkspaceOwnerChangeID`. Both other requests return 409. Exactly one `wdoc.sys.WorkspaceOwnerChange` and one projector trigger |
+| Request `DstWSID` after creation under `DstWSID`, after `SrcWSID → DstWSID` completes and after a failed move from `DstWSID` to a third parent | Each returns 200 `Completed` without inserting a new `wdoc.sys.WorkspaceOwnerChange`. Return `WDocWorkspaceOwnerChangeID` only for the move that created the current links |
+| After `SrcWSID → DstWSID`, move to a third parent or back to `SrcWSID`, then request the original `DstWSID` again | Each different destination starts a fresh attempt from the current owner. Reading the old ID still returns its historical status |
+| Drop acceptance and step replies and restart the projector after each write | Replaying the insert reuses the same child and allocation record IDs. Completed and failed inserts cause no further writes |
+| Claim N after preflight, conflict after reservation, interrupt cleanup and deliver old callbacks after replacement | Winner preserved. Unproven cleanup stays pending. Only verified failure permits replacement. Delayed reservations, publication and callbacks have no effect |
+| Use pre-issued tokens enriched for `SrcWSID` and `DstWSID`, a direct profile, user and API tokens scoped to `Moving WSID`, explicit membership and a pending invite | Only parent-derived permissions change at switch. Independent access and invite acceptance still work |
+| Create a plain child and registry login, replay old unmarked inserts and move a templated child | Ordinary initialization still runs. No allocator, template, post-init or descriptor insert for the move. [TestAuthnTechnical_LoginCreation](../../../../pkg/sys/it/authn_test.go) · [TestBasicUsage_Workspace](../../../../pkg/sys/it/impl_workspace_test.go) |
+
+## Voedger implementation work
+
+- Add the two commands, `wdoc.sys.WorkspaceOwnerChange` with `UNIQUE(WSID)` for active documents, optional link markers and a single replayable projector
+- Share lookup and name checks, validate lifecycle callbacks and generic writes, and skip move inserts in both provisioning projectors
+- Run the verification matrix through VIT and federation fault injection
