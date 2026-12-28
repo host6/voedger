@@ -68,4 +68,4 @@ require (
 	gopkg.in/inf.v0 v0.9.1 // indirect
 )
 
-replace github.com/untillpro/dynobuffers => github.com/host6/dynobuffers v0.0.0-20261228120457-aa174dceed6c
+replace github.com/untillpro/dynobuffers => github.com/host6/dynobuffers v0.0.0-20261228123341-74ba22df271f
